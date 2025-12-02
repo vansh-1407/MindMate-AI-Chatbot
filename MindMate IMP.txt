@@ -1,0 +1,155 @@
+#openai API Key 
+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
+
+#secret app key 
+af9e1319825c19b006868af98024be9eec73f9c5279b2d85c8a99a72ce745655
+
+#openai cmd download needed 
+pip install openai==0.28.0
+ this version is required coz the api key is supporting this one only 
+
+
+
+
+
+
+
+
+
+
+
+from flask import Flask, render_template, request, jsonify, redirect, url_for, session
+from pymongo import MongoClient
+import openai
+import os
+from datetime import datetime
+import traceback
+
+# --- Configuration ---
+openai.api_key = os.getenv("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")  # Use environment variable
+
+app = Flask(__name__)
+app.secret_key = "af9e1319825c19b006868af98024be9eec73f9c5279b2d85c8a99a72ce745655"
+
+MONGO_URI = "mongodb://localhost:27017/"
+client = MongoClient(MONGO_URI)
+db = client["MindMate"]
+chat_collection = db["chat_sessions"]
+users_collection = db["users"]
+feedback_collection = db["feedback"]
+
+WORD_LIMIT = 3000  # Limit for a single chat session
+
+def count_words(messages):
+    return sum(len(msg["message"].split()) for msg in messages)
+
+@app.route('/')
+def home():
+    if "user" in session:
+        return redirect(url_for("chat_page"))
+    return render_template("login.html")
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    if request.method == 'POST':
+        username = request.form.get("username")
+        password = request.form.get("password")
+        user = users_collection.find_one({"username": username, "password": password})
+        if user:
+            session["user"] = username
+            return redirect(url_for("chat_page"))
+        return "Invalid username or password", 401
+    return render_template("login.html")
+
+@app.route('/signup', methods=['GET', 'POST'])
+def signup():
+    if request.method == 'POST':
+        username = request.form.get("username")
+        password = request.form.get("password")
+        if users_collection.find_one({"username": username}):
+            return "Username already exists", 400
+        users_collection.insert_one({"username": username, "password": password})
+        return redirect(url_for("login"))
+    return render_template("signup.html")
+
+@app.route('/logout')
+def logout():
+    session.pop("user", None)
+    return redirect(url_for("home"))
+
+@app.route('/chat_page')
+def chat_page():
+    if "user" not in session:
+        return redirect(url_for("login"))
+    return render_template('index.html')
+
+@app.route('/chat', methods=['POST'])
+def chat():
+    if "user" not in session:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    data = request.get_json()
+    user_message = data.get("message")
+    session_id = data.get("session_id")
+    
+    if not session_id or not user_message:
+        return jsonify({"error": "Session ID and message are required"}), 400
+
+    chat_history = list(chat_collection.find({"session_id": session_id}))
+    total_words = count_words(chat_history)
+    
+    if total_words + len(user_message.split()) > WORD_LIMIT:
+        return jsonify({"new_chat": True, "message": "Word limit reached. Please start a new chat."})
+    
+    user_entry = {"session_id": session_id, "message": user_message, "role": "user", "timestamp": datetime.now(), "username": session["user"]}
+    chat_collection.insert_one(user_entry)
+
+    try:
+        response = openai.ChatCompletion.create(
+            model="gpt-4o-mini",
+            messages=[{"role": "user", "content": user_message}]
+        )
+        bot_message = response['choices'][0]['message']['content']
+        bot_entry = {"session_id": session_id, "message": bot_message, "role": "bot", "timestamp": datetime.now(), "username": session["user"]}
+        chat_collection.insert_one(bot_entry)
+        return jsonify({"response": bot_message})
+    except openai.error.OpenAIError as e:
+        print("OpenAI API Error:", str(e))
+        return jsonify({"error": f"OpenAI API Error: {str(e)}"}), 500
+    except Exception as e:
+        print("Unexpected Error:", str(e))
+        return jsonify({"error": f"Unexpected Error: {str(e)}"}), 500
+
+@app.route('/faq')
+def faq():
+    faqs = [
+        {"question": "How does MindMate work?", "answer": "MindMate is an AI chatbot designed to assist with mental health inquiries."},
+        {"question": "Is my data secure?", "answer": "Yes, MindMate ensures your conversations are private and secure."},
+        {"question": "Can MindMate replace therapy?", "answer": "No, MindMate is a supportive tool but not a replacement for professional therapy."}
+    ]
+    return jsonify(faqs)
+
+@app.route('/feedback', methods=['POST'])
+def feedback():
+    data = request.get_json()
+    feedback_text = data.get("feedback")
+    if not feedback_text:
+        return jsonify({"error": "Feedback cannot be empty"}), 400
+    feedback_collection.insert_one({"feedback": feedback_text, "timestamp": datetime.now()})
+    return jsonify({"message": "Thank you for your feedback!"})
+
+@app.route('/delete_session', methods=['POST'])
+def delete_session():
+    if "user" not in session:
+        return jsonify({"error": "Unauthorized"}), 401
+
+    data = request.get_json()
+    session_id = data.get("session_id")
+    if not session_id:
+        return jsonify({"error": "Session ID required"}), 400
+
+    result = chat_collection.delete_many({"session_id": session_id, "username": session["user"]})
+    return jsonify({"deleted_count": result.deleted_count})
+
+if __name__ == '__main__':
+    app.run(debug=True)
